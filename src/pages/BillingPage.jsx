@@ -9,11 +9,14 @@ import {
   LuSave,
   LuScanBarcode,
   LuSearch,
+  LuSmartphone,
   LuTrash2,
   LuUser,
 } from 'react-icons/lu';
 import { useStore } from '../context/StoreContext';
+import { useScanner } from '../modules/scanner/ScannerContext';
 import { PAYMENT_METHODS } from '../data/defaults';
+import { calculateInvoiceTotals } from '../utils/invoiceMath';
 import { formatCurrency, formatSignedRoundOff } from '../utils/format';
 import { playErrorBeep, playScanBeep } from '../utils/sound';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -36,9 +39,127 @@ export default function BillingPage() {
     finalizeInvoice,
     notify,
   } = useStore();
+  const {
+    isMobileConnected,
+    activeSession,
+    startSession,
+    setShowModal: setShowScannerModal,
+    registerBarcodeHandler,
+  } = useScanner();
 
   const sym = settings.currencySymbol || '₹';
   const scanInputRef = useRef(null);
+  const productsRef = useRef(products);
+  const draftRef = useRef(draft);
+  const settingsRef = useRef(settings);
+
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  // Register live mobile scanner callback for Billing
+  useEffect(() => {
+    registerBarcodeHandler((data) => {
+      const barcode = String(data?.barcode || '').trim();
+      const action = data?.action === 'decrement' ? 'decrement' : 'add';
+      const curSettings = settingsRef.current;
+      const curDraft = draftRef.current;
+      const curSym = curSettings.currencySymbol || '₹';
+
+      const product = productsRef.current.find(
+        (p) => p.barcode.toLowerCase() === barcode.toLowerCase()
+      );
+      if (!product) {
+        playErrorBeep(curSettings.soundEnabled);
+        notify(`Scanned barcode "${barcode}" not found in catalog.`, 'error');
+        return {
+          success: false,
+          message: `Barcode "${barcode}" not found in catalog`,
+          mode: 'billing',
+          currencySymbol: curSym,
+        };
+      }
+
+      const existing = curDraft.items.find((i) => i.barcode === product.barcode);
+      let nextItems;
+      let nextQty = 0;
+
+      if (action === 'decrement') {
+        if (!existing) {
+          return {
+            success: false,
+            message: `${product.name} is not in the current bill`,
+            productName: product.name,
+            mode: 'billing',
+            currencySymbol: curSym,
+          };
+        }
+        nextQty = Math.max(0, existing.quantity - 1);
+        updateDraftItem(product.barcode, { quantity: nextQty });
+        nextItems = curDraft.items
+          .map((i) => (i.barcode === product.barcode ? { ...i, quantity: nextQty } : i))
+          .filter((i) => i.quantity > 0);
+        playScanBeep(curSettings.soundEnabled);
+        notify(`Removed 1 × ${product.name} via phone.`, 'default');
+      } else {
+        addItemToDraft(product, 1);
+        nextQty = existing ? existing.quantity + 1 : 1;
+        nextItems = existing
+          ? curDraft.items.map((i) =>
+              i.barcode === product.barcode ? { ...i, quantity: nextQty } : i
+            )
+          : [
+              ...curDraft.items,
+              {
+                barcode: product.barcode,
+                name: product.name,
+                unit: product.unit || 'pcs',
+                price: product.price,
+                taxRate: product.taxRate,
+                discountPct: 0,
+                quantity: 1,
+              },
+            ];
+        playScanBeep(curSettings.soundEnabled);
+        notify(`Scanned ${product.name} (×${nextQty}) via phone.`, 'success');
+      }
+
+      const nextTotals = calculateInvoiceTotals({
+        items: nextItems,
+        invoiceDiscountType: curDraft.invoiceDiscountType,
+        invoiceDiscountValue: curDraft.invoiceDiscountValue,
+        taxEnabled: curSettings.taxEnabled,
+        taxMode: curSettings.taxMode,
+        autoRoundOff: curSettings.autoRoundOff,
+        amountTendered: curDraft.amountTendered,
+      });
+
+      return {
+        success: true,
+        productName: product.name,
+        price: product.price,
+        qty: nextQty,
+        cartTotal: nextTotals.grandTotal,
+        itemCount: nextTotals.itemCount,
+        currencySymbol: curSym,
+        mode: 'billing',
+        message:
+          action === 'decrement'
+            ? nextQty > 0
+              ? `Updated qty: ${nextQty}`
+              : 'Removed from bill'
+            : `${formatCurrency(product.price, curSym)} · Qty: ${nextQty}`,
+      };
+    });
+
+    return () => registerBarcodeHandler(null);
+  }, [registerBarcodeHandler, addItemToDraft, updateDraftItem, notify]);
 
   const [query, setQuery] = useState('');
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -261,6 +382,26 @@ export default function BillingPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => (activeSession ? setShowScannerModal(true) : startSession())}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors active:scale-[0.98] cursor-pointer ${
+              isMobileConnected
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                : 'border-border bg-surface text-foreground hover:bg-subtle'
+            }`}
+          >
+            <LuSmartphone className="h-3.5 w-3.5" />
+            {isMobileConnected ? (
+              <>
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                Phone Connected
+              </>
+            ) : (
+              'Connect Phone'
+            )}
+          </button>
+
           <label className="inline-flex items-center gap-2 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-foreground cursor-pointer select-none">
             <input
               type="checkbox"

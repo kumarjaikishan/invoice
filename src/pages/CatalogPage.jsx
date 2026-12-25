@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   LuDownload,
@@ -6,11 +6,13 @@ import {
   LuPlus,
   LuSearch,
   LuShoppingCart,
+  LuSmartphone,
   LuTrash2,
   LuUpload,
   LuX,
 } from 'react-icons/lu';
 import { useStore } from '../context/StoreContext';
+import { useScanner } from '../modules/scanner/ScannerContext';
 import { CATEGORIES } from '../data/defaults';
 import { exportProductsCsv, formatCurrency, parseCsvLine } from '../utils/format';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -37,6 +39,13 @@ export default function CatalogPage() {
     addItemToDraft,
     notify,
   } = useStore();
+  const {
+    isMobileConnected,
+    activeSession,
+    startSession,
+    setShowModal: setShowScannerModal,
+    registerBarcodeHandler,
+  } = useScanner();
   const sym = settings.currencySymbol || '₹';
 
   const [search, setSearch] = useState('');
@@ -46,6 +55,63 @@ export default function CatalogPage() {
   const [form, setForm] = useState(emptyForm);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const fileInputRef = useRef(null);
+  const modalOpenRef = useRef(modalOpen);
+  const productsRef = useRef(products);
+
+  useEffect(() => {
+    modalOpenRef.current = modalOpen;
+  }, [modalOpen]);
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+
+  // Register live mobile scanner handler for Catalog:
+  // fills barcode input when Add/Edit modal is open, or opens Add Product / filters catalog
+  useEffect(() => {
+    registerBarcodeHandler((data) => {
+      const barcode = String(data?.barcode || '').trim();
+      if (!barcode) return { success: false, message: 'Empty barcode', mode: 'catalog' };
+
+      if (modalOpenRef.current) {
+        setForm((prev) => ({ ...prev, barcode }));
+        notify(`Barcode "${barcode}" filled into form.`, 'success');
+        return {
+          success: true,
+          mode: 'catalog',
+          productName: barcode,
+          message: 'Filled into product barcode field',
+        };
+      }
+
+      const existing = productsRef.current.find(
+        (p) => p.barcode.toLowerCase() === barcode.toLowerCase()
+      );
+      if (existing) {
+        setSearch(barcode);
+        setCategoryFilter('All');
+        notify(`Found "${existing.name}" in catalog.`, 'success');
+        return {
+          success: true,
+          mode: 'catalog',
+          productName: existing.name,
+          message: `Found in catalog (${formatCurrency(existing.price, sym)})`,
+        };
+      }
+
+      setEditingBarcode(null);
+      setForm({ ...emptyForm, barcode });
+      setModalOpen(true);
+      notify(`New barcode "${barcode}" — enter product details.`, 'default');
+      return {
+        success: true,
+        mode: 'catalog',
+        productName: barcode,
+        message: 'Opened Add Product form on desktop',
+      };
+    });
+
+    return () => registerBarcodeHandler(null);
+  }, [registerBarcodeHandler, notify, sym]);
 
   const stats = useMemo(() => {
     const totalValue = products.reduce(
@@ -161,6 +227,19 @@ export default function CatalogPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => (activeSession ? setShowScannerModal(true) : startSession())}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors active:scale-[0.98] cursor-pointer ${
+              isMobileConnected
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                : 'border-border bg-surface text-foreground hover:bg-subtle'
+            }`}
+          >
+            <LuSmartphone className="h-3.5 w-3.5" />
+            {isMobileConnected ? 'Phone Live' : 'Scan from Phone'}
+          </button>
+
           <input
             ref={fileInputRef}
             type="file"

@@ -8,16 +8,19 @@ import {
   LuReceipt,
   LuScanBarcode,
   LuSettings,
+  LuSmartphone,
   LuSun,
   LuVolume2,
   LuVolumeX,
   LuX,
 } from 'react-icons/lu';
 import { useStore } from '../context/StoreContext';
+import { useScanner } from '../modules/scanner/ScannerContext';
 import { ToastStack } from './Toast';
 
 export function Layout() {
   const { settings, toggleTheme, updateSettings, draftTotals, products, invoices } = useStore();
+  const { isMobileConnected, activeSession, startSession, setShowModal, loading: scannerLoading } = useScanner();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const lowStockCount = useMemo(
@@ -125,6 +128,36 @@ export function Layout() {
         </nav>
 
         <div className="border-t border-border p-2.5 space-y-1">
+          <button
+            type="button"
+            onClick={() => (activeSession ? setShowModal(true) : startSession())}
+            disabled={scannerLoading}
+            className={`flex w-full items-center justify-between rounded-md border px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+              isMobileConnected
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                : activeSession
+                ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                : 'border-border bg-canvas text-foreground hover:bg-subtle'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <LuSmartphone className="h-3.5 w-3.5" />
+              Phone Scanner
+            </span>
+            <span className="flex items-center gap-1.5 text-[11px]">
+              {isMobileConnected ? (
+                <>
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  Live
+                </>
+              ) : activeSession ? (
+                'Waiting'
+              ) : (
+                'Pair'
+              )}
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={() => updateSettings({ soundEnabled: !settings.soundEnabled })}
