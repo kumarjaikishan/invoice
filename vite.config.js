@@ -22,4 +22,29 @@ export default defineConfig({
     host: true,
     port: 4173,
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react-vendor',
+              test: /[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: 'scanner-net',
+              test: /[\\/]node_modules[\\/](peerjs|socket\.io-client|engine\.io-client|webrtc-adapter|@msgpack|peerjs-js-binarypack)[\\/]/,
+              priority: 15,
+            },
+            {
+              name: 'icons-qr',
+              test: /[\\/]node_modules[\\/](react-icons|qrcode\.react)[\\/]/,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
+  },
 })

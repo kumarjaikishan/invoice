@@ -5,11 +5,20 @@ import { ScannerProvider } from './modules/scanner/ScannerContext';
 import { ScannerModal } from './modules/scanner/ScannerModal';
 import { Layout } from './components/Layout';
 import BillingPage from './pages/BillingPage';
-import CatalogPage from './pages/CatalogPage';
-import HistoryPage from './pages/HistoryPage';
-import SettingsPage from './pages/SettingsPage';
 
+const CatalogPage = lazy(() => import('./pages/CatalogPage'));
+const HistoryPage = lazy(() => import('./pages/HistoryPage'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const MobileScanner = lazy(() => import('./modules/scanner/MobileScanner'));
+
+function PageFallback() {
+  return (
+    <div className="space-y-4 animate-pulse" aria-hidden="true">
+      <div className="h-7 w-40 rounded-md bg-subtle" />
+      <div className="h-64 rounded-lg border border-border bg-surface" />
+    </div>
+  );
+}
 
 export default function App() {
   return (
@@ -36,9 +45,30 @@ export default function App() {
             {/* Desktop app layout */}
             <Route element={<Layout />}>
               <Route index element={<BillingPage />} />
-              <Route path="/catalog" element={<CatalogPage />} />
-              <Route path="/history" element={<HistoryPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
+              <Route
+                path="/catalog"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <CatalogPage />
+                  </Suspense>
+                }
+              />
+              <Route
+                path="/history"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <HistoryPage />
+                  </Suspense>
+                }
+              />
+              <Route
+                path="/settings"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <SettingsPage />
+                  </Suspense>
+                }
+              />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
           </Routes>

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#09090b"/>
+  <!-- Scanner corner brackets -->
+  <path d="M18 14h-4a2 2 0 0 0-2 2v4M46 14h4a2 2 0 0 1 2 2v4M18 50h-4a2 2 0 0 1-2-2v-4M46 50h4a2 2 0 0 0 2-2v-4" stroke="#f4f4f5" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Crisp barcode bars -->
+  <rect x="20" y="21" width="3.5" height="22" rx="1" fill="#f4f4f5"/>
+  <rect x="26.5" y="21" width="2.2" height="22" rx="0.8" fill="#f4f4f5"/>
+  <rect x="31.5" y="21" width="4" height="22" rx="1" fill="#f4f4f5"/>
+  <rect x="38.5" y="21" width="2" height="22" rx="0.8" fill="#f4f4f5"/>
+  <rect x="43" y="21" width="3" height="22" rx="1" fill="#f4f4f5"/>
+  <!-- Accent scan beam -->
+  <rect x="14" y="30.5" width="36" height="3" rx="1.5" fill="#3b82f6"/>
+</svg>

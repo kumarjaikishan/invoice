@@ -11,6 +11,8 @@ import {
 const ScannerContext = createContext(null);
 const SESSION_STORAGE_KEY = 'invoicedesk_scanner_session_v1';
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const HEARTBEAT_CHECK_INTERVAL_MS = 2000;
+const HEARTBEAT_TIMEOUT_MS = 7500;
 
 export function ScannerProvider({ children }) {
   const { notify } = useStore();
@@ -26,19 +28,64 @@ export function ScannerProvider({ children }) {
   const connRef = useRef(null);
   const barcodeHandlerRef = useRef(null);
   const startingRef = useRef(false);
+  const heartbeatWatchdogRef = useRef(null);
+  const lastHeartbeatAtRef = useRef(0);
+  const mobileConnectedRef = useRef(false);
+  const pcDisconnectTimerRef = useRef(null);
+
+  const clearWatchdog = useCallback(() => {
+    if (heartbeatWatchdogRef.current) {
+      clearInterval(heartbeatWatchdogRef.current);
+      heartbeatWatchdogRef.current = null;
+    }
+    if (pcDisconnectTimerRef.current) {
+      clearTimeout(pcDisconnectTimerRef.current);
+      pcDisconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const markMobileConnected = useCallback(
+    ({ silent = false } = {}) => {
+      const wasConnected = mobileConnectedRef.current;
+      mobileConnectedRef.current = true;
+      lastHeartbeatAtRef.current = Date.now();
+      setIsMobileConnected(true);
+      setShowModal(false);
+      if (!silent && !wasConnected) {
+        notify('Mobile scanner connected.', 'success');
+      }
+    },
+    [notify]
+  );
+
+  const markMobileDisconnected = useCallback(
+    ({ silentToast = false } = {}) => {
+      clearWatchdog();
+      const wasConnected = mobileConnectedRef.current;
+      mobileConnectedRef.current = false;
+      setIsMobileConnected(false);
+      if (!silentToast && wasConnected) {
+        notify('Mobile scanner disconnected.', 'default');
+      }
+    },
+    [clearWatchdog, notify]
+  );
 
   const cleanupConnections = useCallback(() => {
+    clearWatchdog();
+    mobileConnectedRef.current = false;
     if (socketRef.current) {
       socketRef.current.disconnect();
       socketRef.current = null;
     }
     if (connRef.current) {
+      const oldConn = connRef.current;
+      connRef.current = null;
       try {
-        connRef.current.close();
+        oldConn.close();
       } catch {
         // Ignore close errors
       }
-      connRef.current = null;
     }
     if (peerRef.current) {
       try {
@@ -48,7 +95,7 @@ export function ScannerProvider({ children }) {
       }
       peerRef.current = null;
     }
-  }, []);
+  }, [clearWatchdog]);
 
   const stopSession = useCallback(() => {
     if (connRef.current && connRef.current.open) {
@@ -135,20 +182,15 @@ export function ScannerProvider({ children }) {
 
       socket.on('disconnect', () => {
         setIsConnected(false);
-        setIsMobileConnected(false);
+        markMobileDisconnected({ silentToast: true });
       });
 
       socket.on('scanner:connected', () => {
-        setIsMobileConnected(true);
-        setShowModal(false);
-        if (!silent) notify('Mobile scanner connected.', 'success');
+        markMobileConnected({ silent });
       });
 
       socket.on('scanner:disconnect', (payload) => {
-        setIsMobileConnected(false);
-        if (payload?.reason !== 'desktop_closed') {
-          notify('Mobile scanner disconnected.', 'default');
-        }
+        markMobileDisconnected({ silentToast: payload?.reason === 'desktop_closed' });
       });
 
       socket.on('scanner:barcode', (data) => {
@@ -166,7 +208,7 @@ export function ScannerProvider({ children }) {
 
       socket.connect();
     },
-    [cleanupConnections, handleIncomingBarcode, notify, stopSession]
+    [cleanupConnections, handleIncomingBarcode, markMobileConnected, markMobileDisconnected, notify, stopSession]
   );
 
   // --- Transport 2: Serverless WebRTC P2P via PeerJS (Cloudflare Pages / Static Hosts) ---
@@ -205,20 +247,121 @@ export function ScannerProvider({ children }) {
         });
 
         peer.on('connection', (conn) => {
-          // Replace any older mobile connection cleanly
+          // Replace any older mobile connection cleanly without triggering a stale disconnect toast
+          clearWatchdog();
           if (connRef.current && connRef.current !== conn) {
+            const oldConn = connRef.current;
+            connRef.current = null;
             try {
-              connRef.current.close();
+              oldConn.close();
             } catch {
               // Ignore
             }
           }
           connRef.current = conn;
+          let pcCleanup = null;
+
+          const detachPcListeners = () => {
+            if (pcCleanup) {
+              pcCleanup();
+              pcCleanup = null;
+            }
+          };
+
+          const handleDeadConnection = () => {
+            if (connRef.current !== conn) return;
+            detachPcListeners();
+            connRef.current = null;
+            try {
+              conn.close();
+            } catch {
+              // Ignore
+            }
+            markMobileDisconnected();
+          };
+
+          const startWatchdog = () => {
+            clearWatchdog();
+            lastHeartbeatAtRef.current = Date.now();
+            heartbeatWatchdogRef.current = setInterval(() => {
+              if (connRef.current !== conn) {
+                clearWatchdog();
+                return;
+              }
+              const dcState = conn.dataChannel?.readyState;
+              const pcState = conn.peerConnection?.connectionState;
+              const iceState = conn.peerConnection?.iceConnectionState;
+              const timedOut =
+                Date.now() - lastHeartbeatAtRef.current > HEARTBEAT_TIMEOUT_MS;
+
+              if (
+                dcState === 'closed' ||
+                dcState === 'closing' ||
+                pcState === 'failed' ||
+                pcState === 'closed' ||
+                iceState === 'failed' ||
+                iceState === 'closed' ||
+                timedOut
+              ) {
+                handleDeadConnection();
+                return;
+              }
+
+              if (conn.open) {
+                try {
+                  conn.send({ type: 'ping', ts: Date.now() });
+                } catch {
+                  handleDeadConnection();
+                }
+              }
+            }, HEARTBEAT_CHECK_INTERVAL_MS);
+          };
+
+          const attachPcListeners = () => {
+            detachPcListeners();
+            const pc = conn.peerConnection;
+            if (!pc) return;
+            const onStateChange = () => {
+              if (connRef.current !== conn) return;
+              const cState = pc.connectionState;
+              const iState = pc.iceConnectionState;
+              if (cState === 'failed' || cState === 'closed' || iState === 'failed' || iState === 'closed') {
+                handleDeadConnection();
+              } else if (cState === 'disconnected' || iState === 'disconnected') {
+                // Short grace window for transient Wi-Fi switch; drop immediately if it stays disconnected
+                if (!pcDisconnectTimerRef.current) {
+                  pcDisconnectTimerRef.current = setTimeout(() => {
+                    pcDisconnectTimerRef.current = null;
+                    if (connRef.current !== conn) return;
+                    if (
+                      pc.connectionState !== 'connected' &&
+                      pc.iceConnectionState !== 'connected' &&
+                      pc.iceConnectionState !== 'completed'
+                    ) {
+                      handleDeadConnection();
+                    }
+                  }, 2500);
+                }
+              } else if (cState === 'connected' || iState === 'connected' || iState === 'completed') {
+                if (pcDisconnectTimerRef.current) {
+                  clearTimeout(pcDisconnectTimerRef.current);
+                  pcDisconnectTimerRef.current = null;
+                }
+              }
+            };
+            pc.addEventListener('connectionstatechange', onStateChange);
+            pc.addEventListener('iceconnectionstatechange', onStateChange);
+            pcCleanup = () => {
+              pc.removeEventListener('connectionstatechange', onStateChange);
+              pc.removeEventListener('iceconnectionstatechange', onStateChange);
+            };
+          };
 
           const markConnected = () => {
-            setIsMobileConnected(true);
-            setShowModal(false);
-            if (!silent) notify('Mobile scanner connected.', 'success');
+            if (connRef.current !== conn) return;
+            markMobileConnected({ silent });
+            attachPcListeners();
+            startWatchdog();
             try {
               conn.send({ type: 'scanner:connected', mode: 'p2p' });
               conn.send({ type: 'scanner:desktop_status', status: 'online' });
@@ -234,7 +377,12 @@ export function ScannerProvider({ children }) {
           }
 
           conn.on('data', (msg) => {
+            if (connRef.current !== conn) return;
             if (!msg || typeof msg !== 'object') return;
+
+            lastHeartbeatAtRef.current = Date.now();
+
+            if (msg.type === 'pong') return;
 
             if (msg.type === 'ping') {
               try {
@@ -246,14 +394,7 @@ export function ScannerProvider({ children }) {
             }
 
             if (msg.type === 'scanner:leave') {
-              setIsMobileConnected(false);
-              notify('Mobile scanner disconnected.', 'default');
-              try {
-                conn.close();
-              } catch {
-                // Ignore
-              }
-              if (connRef.current === conn) connRef.current = null;
+              handleDeadConnection();
               return;
             }
 
@@ -304,16 +445,17 @@ export function ScannerProvider({ children }) {
 
           conn.on('close', () => {
             if (connRef.current === conn) {
+              detachPcListeners();
               connRef.current = null;
-              setIsMobileConnected(false);
-              notify('Mobile scanner disconnected.', 'default');
+              markMobileDisconnected();
             }
           });
 
           conn.on('error', () => {
             if (connRef.current === conn) {
+              detachPcListeners();
               connRef.current = null;
-              setIsMobileConnected(false);
+              markMobileDisconnected();
             }
           });
         });
@@ -351,7 +493,7 @@ export function ScannerProvider({ children }) {
           }
         });
       }),
-    [cleanupConnections, handleIncomingBarcode, notify]
+    [cleanupConnections, clearWatchdog, handleIncomingBarcode, markMobileConnected, markMobileDisconnected, notify]
   );
 
   // Restore active session on desktop reload

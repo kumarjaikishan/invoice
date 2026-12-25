@@ -386,6 +386,17 @@ export default function MobileScanner() {
           addDebugLog('P2P connected directly to desktop');
           flushPendingQueue();
 
+          const pc = conn.peerConnection;
+          if (pc) {
+            pc.addEventListener('connectionstatechange', () => {
+              if (cancelled || connRef.current !== conn) return;
+              if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+                setConnectionStatus('disconnected');
+                clearInterval(heartbeatRef.current);
+              }
+            });
+          }
+
           clearInterval(heartbeatRef.current);
           heartbeatRef.current = setInterval(() => {
             if (conn.open) {
@@ -395,12 +406,22 @@ export default function MobileScanner() {
                 // Ignore
               }
             }
-          }, 10000);
+          }, 2500);
         });
 
         conn.on('data', (msg) => {
           if (!msg || typeof msg !== 'object') return;
           if (msg.type === 'pong') return;
+          if (msg.type === 'ping') {
+            if (conn.open) {
+              try {
+                conn.send({ type: 'pong', ts: Date.now() });
+              } catch {
+                // Ignore
+              }
+            }
+            return;
+          }
           if (msg.type === 'scanner:connected') {
             setDesktopStatus('online');
             flushPendingQueue();
@@ -474,10 +495,46 @@ export default function MobileScanner() {
         addDebugLog(`P2P error: ${err?.type || err?.message || 'unknown'}`);
       });
 
+      const sendLeaveP2P = () => {
+        const activeConn = connRef.current;
+        if (activeConn && activeConn.open) {
+          try {
+            activeConn.send({ type: 'scanner:leave' });
+          } catch {
+            // Ignore
+          }
+        }
+      };
+
+      const handlePageHide = () => {
+        sendLeaveP2P();
+        if (connRef.current) {
+          try {
+            connRef.current.close();
+          } catch {
+            // Ignore
+          }
+        }
+      };
+
+      const handlePageShow = (e) => {
+        if (e.persisted && !cancelled) {
+          connectToDesktop();
+        }
+      };
+
+      window.addEventListener('pagehide', handlePageHide);
+      window.addEventListener('beforeunload', sendLeaveP2P);
+      window.addEventListener('pageshow', handlePageShow);
+
       return () => {
         cancelled = true;
+        window.removeEventListener('pagehide', handlePageHide);
+        window.removeEventListener('beforeunload', sendLeaveP2P);
+        window.removeEventListener('pageshow', handlePageShow);
         clearTimeout(reconnectTimer);
         clearInterval(heartbeatRef.current);
+        sendLeaveP2P();
         if (connRef.current) {
           try {
             connRef.current.close();
@@ -548,7 +605,19 @@ export default function MobileScanner() {
 
     socketRef.current = socket;
 
+    const sendLeaveRelay = () => {
+      if (socket.connected) {
+        socket.emit('scanner:leave');
+      }
+    };
+
+    window.addEventListener('pagehide', sendLeaveRelay);
+    window.addEventListener('beforeunload', sendLeaveRelay);
+
     return () => {
+      window.removeEventListener('pagehide', sendLeaveRelay);
+      window.removeEventListener('beforeunload', sendLeaveRelay);
+      sendLeaveRelay();
       socket.disconnect();
       socketRef.current = null;
     };
