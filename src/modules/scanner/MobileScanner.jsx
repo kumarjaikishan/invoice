@@ -20,6 +20,12 @@ import {
   LuZoomIn,
 } from 'react-icons/lu';
 import { getScannerServerUrl } from './scannerSocket';
+import {
+  createPeer,
+  hasCustomRelayUrl,
+  normalizePairCode,
+  toPeerId,
+} from './scannerP2P';
 import { formatCurrency } from '../../utils/format';
 
 // Bundle local WASM binary so barcode decoding works completely offline on LAN Wi-Fi
@@ -113,6 +119,13 @@ export default function MobileScanner() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const token = searchParams.get('session') || '';
+  const urlMode = searchParams.get('mode');
+  const transportMode =
+    urlMode === 'relay' || urlMode === 'p2p'
+      ? urlMode
+      : hasCustomRelayUrl() || import.meta.env.DEV
+      ? 'relay'
+      : 'p2p';
 
   // Manual 6-digit code entry state (when opened without ?session=...)
   const [pairCodeInput, setPairCodeInput] = useState('');
@@ -156,6 +169,9 @@ export default function MobileScanner() {
   const canvasRef = useRef(null);
   const activeStreamRef = useRef(null);
   const socketRef = useRef(null);
+  const peerRef = useRef(null);
+  const connRef = useRef(null);
+  const heartbeatRef = useRef(null);
   const rafRef = useRef(null);
   const isDecodingRef = useRef(false);
   const lastWasmRunRef = useRef(0);
@@ -218,7 +234,7 @@ export default function MobileScanner() {
 
   const handleResolvePairCode = async (e) => {
     e.preventDefault();
-    const digits = pairCodeInput.replace(/\D/g, '');
+    const digits = normalizePairCode(pairCodeInput);
     if (digits.length !== 6) {
       setPairError('Enter the 6-digit pairing code shown on your desktop.');
       return;
@@ -226,20 +242,28 @@ export default function MobileScanner() {
     setResolvingCode(true);
     setPairError('');
     try {
-      const serverUrl = getScannerServerUrl();
-      const res = await fetch(`${serverUrl}/api/scanner/resolve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pairCode: digits }),
-      });
-      const json = await res.json();
-      if (!res.ok || !json?.data?.scannerToken) {
-        setPairError(json?.message || 'Invalid or expired pairing code.');
-        return;
+      if (hasCustomRelayUrl() || import.meta.env.DEV) {
+        try {
+          const serverUrl = getScannerServerUrl();
+          const res = await fetch(`${serverUrl}/api/scanner/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pairCode: digits }),
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (res.ok && ct.includes('application/json')) {
+            const json = await res.json();
+            if (json?.data?.scannerToken) {
+              setSearchParams({ session: json.data.scannerToken, mode: 'relay' });
+              return;
+            }
+          }
+        } catch {
+          // Fall through to serverless P2P
+        }
       }
-      setSearchParams({ session: json.data.scannerToken });
-    } catch {
-      setPairError('Could not reach the POS server. Check Wi-Fi connection.');
+      // Serverless P2P mode (Cloudflare Pages, Netlify, Vercel, etc.)
+      setSearchParams({ session: digits, mode: 'p2p' });
     } finally {
       setResolvingCode(false);
     }
@@ -294,10 +318,28 @@ export default function MobileScanner() {
   );
 
   const flushPendingQueue = useCallback(() => {
-    const activeSocket = socketRef.current;
-    if (!activeSocket || !activeSocket.connected || pendingQueueRef.current.length === 0) {
+    if (pendingQueueRef.current.length === 0) return;
+
+    if (transportMode === 'p2p') {
+      const conn = connRef.current;
+      if (!conn || !conn.open) return;
+      const items = [...pendingQueueRef.current];
+      pendingQueueRef.current = [];
+      setQueuedCount(0);
+      items.forEach((item) => {
+        addDebugLog(`Flushing queued scan (P2P): ${item.barcode}`);
+        try {
+          conn.send({ type: 'barcodeDetected', payload: item });
+        } catch {
+          pendingQueueRef.current.push(item);
+          setQueuedCount(pendingQueueRef.current.length);
+        }
+      });
       return;
     }
+
+    const activeSocket = socketRef.current;
+    if (!activeSocket || !activeSocket.connected) return;
     const items = [...pendingQueueRef.current];
     pendingQueueRef.current = [];
     setQueuedCount(0);
@@ -310,11 +352,148 @@ export default function MobileScanner() {
         }
       });
     });
-  }, [addDebugLog]);
+  }, [addDebugLog, transportMode]);
 
-  // Socket.IO connection lifecycle
+  // Connection lifecycle: supports both serverless P2P (PeerJS) and Socket.IO relay
   useEffect(() => {
     if (!token) return;
+
+    if (transportMode === 'p2p') {
+      let cancelled = false;
+      let reconnectTimer = null;
+      const targetPeerId = toPeerId(token);
+
+      addDebugLog(`Starting P2P link to ${targetPeerId}`);
+      setConnectionStatus('connecting');
+      setSessionError('');
+
+      const peer = createPeer();
+      peerRef.current = peer;
+
+      const connectToDesktop = () => {
+        if (cancelled || peer.destroyed || !peer.open) return;
+        if (connRef.current && connRef.current.open) return;
+
+        addDebugLog('Opening WebRTC data channel...');
+        const conn = peer.connect(targetPeerId, { reliable: true });
+        connRef.current = conn;
+
+        conn.on('open', () => {
+          if (cancelled) return;
+          setConnectionStatus('connected');
+          setDesktopStatus('online');
+          setSessionError('');
+          addDebugLog('P2P connected directly to desktop');
+          flushPendingQueue();
+
+          clearInterval(heartbeatRef.current);
+          heartbeatRef.current = setInterval(() => {
+            if (conn.open) {
+              try {
+                conn.send({ type: 'ping', ts: Date.now() });
+              } catch {
+                // Ignore
+              }
+            }
+          }, 10000);
+        });
+
+        conn.on('data', (msg) => {
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'pong') return;
+          if (msg.type === 'scanner:connected') {
+            setDesktopStatus('online');
+            flushPendingQueue();
+            return;
+          }
+          if (msg.type === 'scanner:desktop_status') {
+            setDesktopStatus(msg.status || 'online');
+            return;
+          }
+          if (msg.type === 'scanner:disconnect') {
+            setSessionError('Desktop closed this session. Scan the new QR code to reconnect.');
+            setConnectionStatus('disconnected');
+            return;
+          }
+          if (msg.type === 'scanner:ack' && !msg.ok) {
+            setLastScanResult((prev) => ({
+              barcode: prev?.barcode || '',
+              status: 'error',
+              message: msg.message || 'Failed to deliver scan',
+            }));
+            return;
+          }
+          if (msg.type === 'scanner:result' && msg.payload) {
+            handleServerResult(msg.payload);
+          }
+        });
+
+        conn.on('close', () => {
+          clearInterval(heartbeatRef.current);
+          if (connRef.current === conn) connRef.current = null;
+          if (cancelled) return;
+          setConnectionStatus('disconnected');
+          addDebugLog('P2P channel closed — retrying...');
+          reconnectTimer = setTimeout(connectToDesktop, 2000);
+        });
+
+        conn.on('error', (err) => {
+          addDebugLog(`P2P channel error: ${err?.message || err?.type || 'unknown'}`);
+        });
+      };
+
+      peer.on('open', () => {
+        if (cancelled) return;
+        addDebugLog('Signaling ready');
+        connectToDesktop();
+      });
+
+      peer.on('disconnected', () => {
+        if (cancelled || peer.destroyed) return;
+        setConnectionStatus('disconnected');
+        addDebugLog('Signaling disconnected — reconnecting...');
+        try {
+          peer.reconnect();
+        } catch {
+          // Ignore
+        }
+      });
+
+      peer.on('error', (err) => {
+        if (cancelled) return;
+        if (err?.type === 'peer-unavailable') {
+          setConnectionStatus('disconnected');
+          setSessionError(
+            'Desktop session not found or expired. Make sure InvoiceDesk is open with Connect Phone active.'
+          );
+          addDebugLog('Peer unavailable — waiting to retry');
+          clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(connectToDesktop, 3500);
+          return;
+        }
+        addDebugLog(`P2P error: ${err?.type || err?.message || 'unknown'}`);
+      });
+
+      return () => {
+        cancelled = true;
+        clearTimeout(reconnectTimer);
+        clearInterval(heartbeatRef.current);
+        if (connRef.current) {
+          try {
+            connRef.current.close();
+          } catch {
+            // Ignore
+          }
+          connRef.current = null;
+        }
+        try {
+          peer.destroy();
+        } catch {
+          // Ignore
+        }
+        peerRef.current = null;
+      };
+    }
 
     const serverUrl = getScannerServerUrl();
     addDebugLog(`Connecting to ${serverUrl}/scanner`);
@@ -373,7 +552,7 @@ export default function MobileScanner() {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [token, addDebugLog, flushPendingQueue, handleServerResult]);
+  }, [token, transportMode, addDebugLog, flushPendingQueue, handleServerResult]);
 
   const emitBarcodeScan = useCallback(
     (rawBarcode, format = '', { bypassCooldown = false, action = 'add' } = {}) => {
@@ -415,6 +594,33 @@ export default function MobileScanner() {
       addDebugLog(`${action === 'decrement' ? 'UNDO' : 'SCAN'} [${format || 'code'}]: ${barcode}`);
 
       const payload = { scanId, barcode, format, action, timestamp: now };
+
+      if (transportMode === 'p2p') {
+        const conn = connRef.current;
+        if (conn && conn.open) {
+          try {
+            conn.send({ type: 'barcodeDetected', payload });
+          } catch {
+            pendingQueueRef.current.push(payload);
+            setQueuedCount(pendingQueueRef.current.length);
+            setLastScanResult({
+              barcode,
+              status: 'sending',
+              message: 'Queued offline — will sync automatically on reconnect',
+            });
+          }
+        } else {
+          pendingQueueRef.current.push(payload);
+          setQueuedCount(pendingQueueRef.current.length);
+          setLastScanResult({
+            barcode,
+            status: 'sending',
+            message: 'Queued offline — will sync automatically on reconnect',
+          });
+        }
+        return;
+      }
+
       const activeSocket = socketRef.current;
 
       if (activeSocket && activeSocket.connected) {
@@ -437,7 +643,7 @@ export default function MobileScanner() {
         });
       }
     },
-    [addDebugLog]
+    [addDebugLog, transportMode]
   );
 
   const startDecodingLoop = useCallback(() => {
@@ -807,6 +1013,30 @@ export default function MobileScanner() {
 
   const handleDisconnect = () => {
     stopCameraAndScanning();
+    clearInterval(heartbeatRef.current);
+    if (connRef.current) {
+      if (connRef.current.open) {
+        try {
+          connRef.current.send({ type: 'scanner:leave' });
+        } catch {
+          // Ignore
+        }
+      }
+      try {
+        connRef.current.close();
+      } catch {
+        // Ignore
+      }
+      connRef.current = null;
+    }
+    if (peerRef.current) {
+      try {
+        peerRef.current.destroy();
+      } catch {
+        // Ignore
+      }
+      peerRef.current = null;
+    }
     if (socketRef.current) {
       socketRef.current.emit('scanner:leave');
       socketRef.current.disconnect();

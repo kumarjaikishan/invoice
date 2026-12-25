@@ -35,7 +35,9 @@ export function ScannerModal() {
 
   const isLocalHost =
     window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-  const hasLanIp = activeSession.localIp && activeSession.localIp !== 'localhost';
+  const sessionMode = activeSession.mode === 'relay' ? 'relay' : 'p2p';
+  const hasLanIp =
+    sessionMode === 'relay' && activeSession.localIp && activeSession.localIp !== 'localhost';
 
   let qrOrigin = window.location.origin;
   if (isLocalHost && hasLanIp) {
@@ -43,8 +45,9 @@ export function ScannerModal() {
     qrOrigin = `${window.location.protocol}//${activeSession.localIp}${port}`;
   }
 
-  const qrValue = `${qrOrigin}/mobile-scanner?session=${activeSession.scannerToken}`;
-  const localTestUrl = `${window.location.origin}/mobile-scanner?session=${activeSession.scannerToken}`;
+  const modeQuery = `&mode=${sessionMode}`;
+  const qrValue = `${qrOrigin}/mobile-scanner?session=${activeSession.scannerToken}${modeQuery}`;
+  const localTestUrl = `${window.location.origin}/mobile-scanner?session=${activeSession.scannerToken}${modeQuery}`;
   const isHttpLan =
     qrOrigin.startsWith('http://') &&
     !qrOrigin.includes('localhost') &&
@@ -128,10 +131,15 @@ export function ScannerModal() {
 
           {/* 6-digit Pairing Code */}
           {formattedCode && (
-            <div className="w-full rounded-md border border-border bg-canvas px-3 py-2 flex items-center justify-between">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                Pairing Code
-              </span>
+            <div className="w-full rounded-md border border-border bg-canvas px-3 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                  Pairing Code
+                </span>
+                <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                  {sessionMode === 'p2p' ? 'Direct P2P' : 'Local Relay'}
+                </span>
+              </div>
               <span className="font-mono text-base font-semibold tracking-widest text-foreground tabular-nums">
                 {formattedCode}
               </span>
